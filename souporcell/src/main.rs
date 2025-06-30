@@ -22,13 +22,13 @@ use rand::seq::SliceRandom;
 const READ_ALT_REF_MIN: &str = "12";
 // for khm
 const MULTIPLY_CLUS: usize = 10;
-const TEMP: f32 = 0.5;
+const TEMP: f32 = 12.0;
 const USE_KHM_VAR: i32 = 1; // (0: EM) (1: KHM) (2: KHM BETA)
 const P_DIM: f32 = 25.0;
 // for two shot
 const MIN_CELL_PER_CLUS: usize = 200;    // consider as assigned if more than this
 const TWO_SHOT: bool = true;
-const TWO_SHOT_OVERCLUSTER_BY: usize = 5; // first run increase the cc count by
+const TWO_SHOT_OVERCLUSTER_BY: usize = 8; // first run increase the cc count by
 const TWO_SHOT_REPLACE_PERCENT: usize = 10; // first replace outliers if target not reached replace randomly
 const TWO_SHOT_LOCK_PERCENT: usize = 80; // lock cc's randomly until target reached
 const THREE_SHOT: bool = true;
@@ -80,16 +80,13 @@ fn souporcell_main(loci_used: usize, cell_data: Vec<CellData>, params: &Params, 
         for iteration in 0..thread_data.solves_per_thread {
             // Initialize cc
             let mut cluster_centers: Vec<Vec<f32>> = init_cluster_centers(loci_used, &cell_data, num_clusters + TWO_SHOT_OVERCLUSTER_BY, params, &mut thread_data.rng);
-            let (log_loss, log_probabilities, current_max);
+            let (log_loss, log_probabilities);
             // Main method
-            (log_loss, log_probabilities, current_max) = khm_temp_annealing(loci_used, &mut cluster_centers, &cell_data, num_clusters + TWO_SHOT_OVERCLUSTER_BY, iteration, thread_data.thread_num, vec![]);
-            if current_max >= thread_data.max_clusters {
-                if log_loss > thread_data.best_total_log_probability {
-                    thread_data.best_total_log_probability = log_loss;
-                    thread_data.best_log_probabilities = log_probabilities;
-                    thread_data.max_clusters = current_max;
-                    thread_data.cluster_centers = cluster_centers.clone();
-                }
+            (log_loss, log_probabilities) = em(loci_used, &mut cluster_centers, &cell_data, num_clusters + TWO_SHOT_OVERCLUSTER_BY, iteration, thread_data.thread_num);
+            if log_loss > thread_data.best_total_log_probability {
+                thread_data.best_total_log_probability = log_loss;
+                thread_data.best_log_probabilities = log_probabilities;
+                thread_data.cluster_centers = cluster_centers.clone();
             }
             eprintln!("thread {} iteration {} done with {}, best so far {} best clusters {}", 
                 thread_data.thread_num, iteration, log_loss, thread_data.best_total_log_probability, thread_data.max_clusters);
@@ -115,30 +112,15 @@ fn souporcell_main(loci_used: usize, cell_data: Vec<CellData>, params: &Params, 
         }
     }
     if TWO_SHOT {
-        let mut assigned_vec: Vec<usize> = vec![0; num_clusters + TWO_SHOT_OVERCLUSTER_BY];
         let mut min_loss_for_each_cluster: Vec<(usize, i32)> = (0..num_clusters + TWO_SHOT_OVERCLUSTER_BY).map(|i| (i, 0)).collect();
         let mut replace_clusters= vec![];
         // find the cluster which has lowest loss for each cell
         for final_log_probability in &best_log_probabilities {
             let index_of_max: usize = final_log_probability.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(index, _)| index).unwrap();
-            let sum: f32 = final_log_probability.iter().sum();
-            let mean = sum / final_log_probability.len() as f32;
             min_loss_for_each_cluster[index_of_max].1 += 1;
             min_loss_for_each_cluster[index_of_max].0 = index_of_max;
-            assigned_vec[index_of_max] += 1;
         }
-        min_loss_for_each_cluster.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        // outlier detection does not work (do first and fourth quater)
-        let cut_off_index_low = 1 * (min_loss_for_each_cluster.len() / 8);
-        let cut_off_index_high = 7 * (min_loss_for_each_cluster.len() / 8);
-        // the cluster centers with less than MIN cells
-        for (cc, assigned_cell_num) in assigned_vec.iter().enumerate() {
-            if *assigned_cell_num < MIN_CELL_PER_CLUS {
-                replace_clusters.push(cc);
-                eprintln!("cluster with less than {} {}", MIN_CELL_PER_CLUS, cc);
-            }
-        }
-        // add the same amount from the other end
+        min_loss_for_each_cluster.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         for add_index in 0..min_loss_for_each_cluster.len() {
             let temp = min_loss_for_each_cluster[min_loss_for_each_cluster.len() - add_index - 1].0;
             if !replace_clusters.contains(&temp) && replace_clusters.len() < num_clusters {
@@ -146,54 +128,17 @@ fn souporcell_main(loci_used: usize, cell_data: Vec<CellData>, params: &Params, 
             }
         }
         // add all outliers and ones below MIN to replace cluster
+        let mut del_clusters = vec![];
         for (index, (cluster, loss)) in min_loss_for_each_cluster.iter().enumerate() {
-            eprint!("{}:\tcluster\t{}\tloss\t{}", index, cluster, loss);
-            if index < cut_off_index_low {
-                if !replace_clusters.contains(&cluster) {
-                    replace_clusters.push(*cluster);
-                }
-                eprint!(" outlier added");
+            if index >= num_clusters {
+                del_clusters.push(cluster);
+                eprint!("{}:\t delete cluster\t{}\tcells\t{}", index, cluster, loss);
             }
-            else if index > cut_off_index_high {
-                if !replace_clusters.contains(&cluster) {
-                    replace_clusters.push(*cluster);
-                }
-                eprint!(" outlier added");
-            }
-            eprintln!("");
         }
-        // delete some replace clusters until required cluster centers
-        let mut del_clusters: Vec<usize> = replace_clusters.choose_multiple(&mut rand::thread_rng(), TWO_SHOT_OVERCLUSTER_BY.min(replace_clusters.len())).cloned().collect();
-        // need more clusters to delete
-        let mut index = 0;
-        while del_clusters.len() < TWO_SHOT_OVERCLUSTER_BY {
-            if !replace_clusters.contains(&index) {
-                del_clusters.push(index);
-            }
-            index += 1;
-        }
-        // using del clusters and prev cc, delete the clusters and manage the replace clusters (shift)
         del_clusters.sort_unstable_by(|a, b| b.cmp(a));
-
         for &index in &del_clusters {
-            best_cluster_centers.remove(index);
+            best_cluster_centers.remove(*index);
         }
-        let mut remap = Vec::with_capacity(best_cluster_centers.len() + del_clusters.len());
-        let mut deleted = del_clusters.into_iter().collect::<std::collections::HashSet<_>>();
-        let mut new_index = 0;
-        for old_index in 0..(best_cluster_centers.len() + deleted.len()) {
-            if deleted.contains(&old_index) {
-                remap.push(None);
-            } else {
-                remap.push(Some(new_index));
-                new_index += 1;
-            }
-        }
-        replace_clusters = replace_clusters
-            .into_iter()
-            .filter_map(|i| remap.get(i).cloned().flatten())
-            .collect();
-        eprintln!("replace clusters {:?}", replace_clusters);
         // rerun
         best_log_probability = f32::NEG_INFINITY;
         best_log_probabilities = Vec::new();
@@ -201,216 +146,29 @@ fn souporcell_main(loci_used: usize, cell_data: Vec<CellData>, params: &Params, 
         let mut threads: Vec<ThreadData> = Vec::new();
         for i in 0..params.threads {
             let mut temp_thread = ThreadData::from_seed(new_seed(&mut rng), solves_per_thread, i);
-            temp_thread.replace_centers = replace_clusters.clone();
             temp_thread.cluster_centers = best_cluster_centers.clone();
             threads.push(temp_thread);
         }
         threads.par_iter_mut().for_each(|thread_data| {
             for iteration in 0..thread_data.solves_per_thread {
-                // replace_cluster_centers, add more randomly if below threshold
-                let mut replace_clusters = thread_data.replace_centers.clone();
-                while replace_clusters.len() < (best_cluster_centers.len() * TWO_SHOT_REPLACE_PERCENT) / 100 {
-                    let add_cluster = thread_data.rng.gen_range(0, num_clusters);
-                    if !replace_clusters.contains(&add_cluster) {
-                        replace_clusters.push(add_cluster);
-                    }
-                }
-                // add random lock clusters for the specified threshold
-                let mut lock_centers= vec![];
-                while lock_centers.len() < (best_cluster_centers.len() * TWO_SHOT_LOCK_PERCENT) / 100 {
-                    let add_cluster = thread_data.rng.gen_range(0, num_clusters);
-                    if !replace_clusters.contains(&add_cluster) && !lock_centers.contains(&add_cluster) {
-                        lock_centers.push(add_cluster);
-                    }
-                    if lock_centers.len() + replace_clusters.len() == num_clusters {
-                        break;
-                    }
-                }
-                eprintln!("Thread {} lock cluster {:?} replace clusters {:?}", thread_data.thread_num, lock_centers, replace_clusters);
                 // replace the cluster centers with newly generated ones
-                let mut new_cluster_centers: Vec<Vec<f32>> = init_cluster_centers(loci_used, &cell_data, replace_clusters.len(), params, &mut thread_data.rng);
                 let mut prev_cluster_centers = thread_data.cluster_centers.clone();
-                for (index, replace_center) in replace_clusters.iter().enumerate() {
-                    prev_cluster_centers[*replace_center] = new_cluster_centers[index].clone();
-                }
-                let (log_loss, log_probabilities, current_max);
+                let (log_loss, log_probabilities);
                 // Main method
-                (log_loss, log_probabilities, current_max) = khm_temp_annealing(loci_used, &mut prev_cluster_centers, &cell_data , num_clusters, iteration, thread_data.thread_num, lock_centers);
-                if current_max >= thread_data.max_clusters {
-                    if log_loss > thread_data.best_total_log_probability {
-                        thread_data.best_total_log_probability = log_loss;
-                        thread_data.best_log_probabilities = log_probabilities;
-                        thread_data.max_clusters = current_max;
-                        thread_data.cluster_centers = prev_cluster_centers.clone();
-                    }
+                (log_loss, log_probabilities) = em(loci_used, &mut prev_cluster_centers, &cell_data , num_clusters, iteration, thread_data.thread_num);
+                if log_loss > thread_data.best_total_log_probability {
+                    thread_data.best_total_log_probability = log_loss;
+                    thread_data.best_log_probabilities = log_probabilities;
+                    thread_data.cluster_centers = prev_cluster_centers.clone();
                 }
                 eprintln!("thread {} iteration {} done with {}, best so far {} best clusters {}",
                     thread_data.thread_num, iteration, log_loss, thread_data.best_total_log_probability, thread_data.max_clusters);
             }
         });
         for thread_data in threads {
-            if thread_data.max_clusters > best_clusters {
-                best_clusters = thread_data.max_clusters;
+            if thread_data.best_total_log_probability > best_log_probability {
                 best_log_probability = thread_data.best_total_log_probability;
                 best_log_probabilities = thread_data.best_log_probabilities;
-                best_cluster_centers = thread_data.cluster_centers.clone();
-            }
-            else if thread_data.max_clusters == best_clusters {
-                if thread_data.best_total_log_probability > best_log_probability {
-                    best_log_probability = thread_data.best_total_log_probability;
-                    best_log_probabilities = thread_data.best_log_probabilities;
-                    best_cluster_centers = thread_data.cluster_centers.clone();
-                }
-            }
-        }
-    }
-    if THREE_SHOT {
-        let mut assigned_vec: Vec<usize> = vec![0; num_clusters];
-        let mut min_loss_for_each_cluster: Vec<(usize, i32)> = (0..num_clusters).map(|i| (i, 0)).collect();
-        let mut replace_clusters= vec![];
-        // find the cluster which has lowest loss for each cell
-        for final_log_probability in &best_log_probabilities {
-            let index_of_max: usize = final_log_probability.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(index, _)| index).unwrap();
-            let sum: f32 = final_log_probability.iter().sum();
-            let mean = sum / final_log_probability.len() as f32;
-            min_loss_for_each_cluster[index_of_max].1 += 1;
-            min_loss_for_each_cluster[index_of_max].0 = index_of_max;
-            assigned_vec[index_of_max] += 1;
-        }
-        min_loss_for_each_cluster.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-        // outlier detection does not work (do first and fourth quater)
-        let cut_off_index_low = 1 * (min_loss_for_each_cluster.len() / 8);
-        let cut_off_index_high = 7 * (min_loss_for_each_cluster.len() / 8);
-        // the cluster centers with less than MIN cells
-        for (cc, assigned_cell_num) in assigned_vec.iter().enumerate() {
-            if *assigned_cell_num < MIN_CELL_PER_CLUS {
-                replace_clusters.push(cc);
-                eprintln!("cluster with less than {} {}", MIN_CELL_PER_CLUS, cc);
-            }
-        }
-        // add the same amount from the other end
-        for add_index in 0..min_loss_for_each_cluster.len() {
-            let temp = min_loss_for_each_cluster[min_loss_for_each_cluster.len() - add_index - 1].0;
-            if !replace_clusters.contains(&temp) && replace_clusters.len() < num_clusters {
-                replace_clusters.push(temp);
-            }
-        }
-        // add all outliers and ones below MIN to replace cluster
-        for (index, (cluster, loss)) in min_loss_for_each_cluster.iter().enumerate() {
-            eprint!("{}:\tcluster\t{}\tloss\t{}", index, cluster, loss);
-            if index < cut_off_index_low {
-                if !replace_clusters.contains(&cluster) {
-                    replace_clusters.push(*cluster);
-                }
-                eprint!(" outlier added");
-            }
-            else if index > cut_off_index_high {
-                if !replace_clusters.contains(&cluster) {
-                    replace_clusters.push(*cluster);
-                }
-                eprint!(" outlier added");
-            }
-            eprintln!("");
-        }
-        // delete some replace clusters until required cluster centers
-        let mut del_clusters: Vec<usize> = replace_clusters.choose_multiple(&mut rand::thread_rng(), TWO_SHOT_OVERCLUSTER_BY.min(replace_clusters.len())).cloned().collect();
-        // need more clusters to delete
-        let mut index = 0;
-        while del_clusters.len() < TWO_SHOT_OVERCLUSTER_BY {
-            if !replace_clusters.contains(&index) {
-                del_clusters.push(index);
-            }
-            index += 1;
-        }
-        // using del clusters and prev cc, delete the clusters and manage the replace clusters (shift)
-        del_clusters.sort_unstable_by(|a, b| b.cmp(a));
-
-        for &index in &del_clusters {
-            best_cluster_centers.remove(index);
-        }
-        let mut remap = Vec::with_capacity(best_cluster_centers.len() + del_clusters.len());
-        let mut deleted = del_clusters.into_iter().collect::<std::collections::HashSet<_>>();
-        let mut new_index = 0;
-        for old_index in 0..(best_cluster_centers.len() + deleted.len()) {
-            if deleted.contains(&old_index) {
-                remap.push(None);
-            } else {
-                remap.push(Some(new_index));
-                new_index += 1;
-            }
-        }
-        replace_clusters = replace_clusters
-            .into_iter()
-            .filter_map(|i| remap.get(i).cloned().flatten())
-            .collect();
-        eprintln!("replace clusters {:?}", replace_clusters);
-        // rerun
-        best_log_probability = f32::NEG_INFINITY;
-        best_log_probabilities = Vec::new();
-        best_clusters = 0;
-        let mut threads: Vec<ThreadData> = Vec::new();
-        for i in 0..params.threads {
-            let mut temp_thread = ThreadData::from_seed(new_seed(&mut rng), solves_per_thread, i);
-            temp_thread.replace_centers = replace_clusters.clone();
-            temp_thread.cluster_centers = best_cluster_centers.clone();
-            threads.push(temp_thread);
-        }
-        threads.par_iter_mut().for_each(|thread_data| {
-            for iteration in 0..thread_data.solves_per_thread {
-                // replace_cluster_centers, add more randomly if below threshold
-                let mut replace_clusters = thread_data.replace_centers.clone();
-                while replace_clusters.len() < (best_cluster_centers.len() * TWO_SHOT_REPLACE_PERCENT) / 100 {
-                    let add_cluster = thread_data.rng.gen_range(0, num_clusters);
-                    if !replace_clusters.contains(&add_cluster) {
-                        replace_clusters.push(add_cluster);
-                    }
-                }
-                // add random lock clusters for the specified threshold
-                let mut lock_centers= vec![];
-                while lock_centers.len() < (best_cluster_centers.len() * TWO_SHOT_LOCK_PERCENT) / 100 {
-                    let add_cluster = thread_data.rng.gen_range(0, num_clusters);
-                    if !replace_clusters.contains(&add_cluster) && !lock_centers.contains(&add_cluster) {
-                        lock_centers.push(add_cluster);
-                    }
-                    if lock_centers.len() + replace_clusters.len() == num_clusters {
-                        break;
-                    }
-                }
-                eprintln!("Thread {} lock cluster {:?} replace clusters {:?}", thread_data.thread_num, lock_centers, replace_clusters);
-                // replace the cluster centers with newly generated ones
-                let mut new_cluster_centers: Vec<Vec<f32>> = init_cluster_centers(loci_used, &cell_data, replace_clusters.len(), params, &mut thread_data.rng);
-                let mut prev_cluster_centers = thread_data.cluster_centers.clone();
-                for (index, replace_center) in replace_clusters.iter().enumerate() {
-                    prev_cluster_centers[*replace_center] = new_cluster_centers[index].clone();
-                }
-                let (log_loss, log_probabilities, current_max);
-                // Main method
-                (log_loss, log_probabilities, current_max) = khm_temp_annealing(loci_used, &mut prev_cluster_centers, &cell_data , num_clusters, iteration, thread_data.thread_num, lock_centers);
-                if current_max >= thread_data.max_clusters {
-                    if log_loss > thread_data.best_total_log_probability {
-                        thread_data.best_total_log_probability = log_loss;
-                        thread_data.best_log_probabilities = log_probabilities;
-                        thread_data.max_clusters = current_max;
-                        thread_data.cluster_centers = prev_cluster_centers.clone();
-                    }
-                }
-                eprintln!("thread {} iteration {} done with {}, best so far {} best clusters {}",
-                    thread_data.thread_num, iteration, log_loss, thread_data.best_total_log_probability, thread_data.max_clusters);
-            }
-        });
-        for thread_data in threads {
-            if thread_data.max_clusters > best_clusters {
-                best_clusters = thread_data.max_clusters;
-                best_log_probability = thread_data.best_total_log_probability;
-                best_log_probabilities = thread_data.best_log_probabilities;
-                best_cluster_centers = thread_data.cluster_centers.clone();
-            }
-            else if thread_data.max_clusters == best_clusters {
-                if thread_data.best_total_log_probability > best_log_probability {
-                    best_log_probability = thread_data.best_total_log_probability;
-                    best_log_probabilities = thread_data.best_log_probabilities;
-                    best_cluster_centers = thread_data.cluster_centers.clone();
-                }
             }
         }
     }
@@ -430,193 +188,114 @@ fn souporcell_main(loci_used: usize, cell_data: Vec<CellData>, params: &Params, 
             if index < log_probs.len() - 1 { print!("\t"); }
         } print!("\n");
     }
-
 }
 
-fn khm_temp_annealing(loci: usize, cluster_centers: &mut Vec<Vec<f32>>, cell_data: &Vec<CellData>, num_clusters: usize, epoch: usize, thread_num: usize, locked_clusters: Vec<usize>) -> (f32, Vec<Vec<f32>>, usize) {
-    // sums and denoms for likelihood calculation
+fn em(loci: usize, mut cluster_centers: &mut Vec<Vec<f32>>, cell_data: &Vec<CellData>, num_clusters: usize, epoch: usize, thread_num: usize) -> (f32, Vec<Vec<f32>>) {
     let mut sums: Vec<Vec<f32>> = Vec::new();
     let mut denoms: Vec<Vec<f32>> = Vec::new();
     for cluster in 0..num_clusters {
         sums.push(Vec::new());
         denoms.push(Vec::new());
-        for _index in 0..loci {
+        for index in 0..loci {
             sums[cluster].push(1.0);
             denoms[cluster].push(2.0); // psuedocounts
         }
     }
-    let log_prior: f32 = (1.0/(num_clusters as f32)).ln();
-    // current iteration
-    let mut good_clusters = vec![];
-    let mut iterations = 0;
-    let mut total_log_loss = f32::NEG_INFINITY;
-    let mut final_total_log_loss = f32::NEG_INFINITY;
-    let mut final_log_probabilities = Vec::new();
-    let mut min_loss_for_each_cluster = vec![(0.0, 0); num_clusters]; 
 
-    for _cell in 0..cell_data.len() {
-        final_log_probabilities.push(Vec::new());
-    }
-    let log_loss_change_limit = 0.01 * (cell_data.len() as f32);
-    let temp_steps = 9;
-    let mut current_max = 0;
-    let mut last_log_loss = f32::NEG_INFINITY;
-    for temp_step in 0..temp_steps {
-        //eprintln!("temp step {}",temp_step);
-        let mut log_loss_change = 10000.0;
-        while (log_loss_change > log_loss_change_limit) && (iterations < 1000) {
-            // should prob calcualte the performance metric too, to quit
-            let mut log_binom_loss = 0.0;
-            // reset sum and denoms
-            reset_sums_denoms(loci, &mut sums, &mut denoms, num_clusters);
-            let mut cell_khm_perfs = vec![];
-            for (celldex, cell) in cell_data.iter().enumerate() {
-                // both log loss and min loss clus
-                let (log_binoms, min_clus) = binomial_loss_with_min_index(cell, &cluster_centers, log_prior);
-                // calculate the cell khm perf function
-                cell_khm_perfs.push((num_clusters as f32).ln() - calculate_khm_perf_for_cell(&log_binoms));
-                // for total loss
-                log_binom_loss += log_sum_exp(&log_binoms);
-                // calculate the q and q sum for cell wrt each cluster
-                let (q_vec, q_sum) = calculate_q_for_current_cell(&log_binoms, min_clus);
-                // calculate khm prob
-                let mut khm_prob = vec![];
-                for entry in q_vec {
-                    khm_prob.push(entry - q_sum); 
-                }
-                // temp determinstic annealing
-                let mut temp = (cell.total_alleles / (TEMP * 2.0f32.powf(temp_step as f32))).max(1.0);
-                if temp_step == temp_steps - 1 { temp = 1.0; }
-                // adjust with temp
-                let adjusted_log_binoms = normalize_in_log_with_temp(&khm_prob, temp);
-                // update sums and denoms
-                update_centers_average(&mut sums, &mut denoms, cell, &adjusted_log_binoms);
-                final_log_probabilities[celldex] = log_binoms;
-                
-            }
-            let khm_log_loss = log_sum_exp(&cell_khm_perfs);
-            total_log_loss = log_binom_loss;
-            log_loss_change = log_binom_loss - last_log_loss;
-            last_log_loss = log_binom_loss;
-            update_final_with_lock(loci, &sums, &denoms, cluster_centers, &locked_clusters);
-            iterations += 1;
-            // using the final log probabilities, get the number of clusters assigned
-            let mut assigned_vec: Vec<usize> = vec![0; num_clusters];
-            for final_log_probability in &final_log_probabilities {
-                let index_of_max: usize = final_log_probability.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(index, _)| index).unwrap();
-                min_loss_for_each_cluster[index_of_max].0 += final_log_probability[index_of_max];
-                min_loss_for_each_cluster[index_of_max].1 = index_of_max;
-                assigned_vec[index_of_max] += 1;
-            }
-            let mut num_of_assigned = 0;
-            for entry in assigned_vec {
-                if entry > MIN_CELL_PER_CLUS {
-                    num_of_assigned += 1;
-                }
-            }
-            if num_of_assigned >= current_max {
-                current_max = num_of_assigned;
-                good_clusters = final_log_probabilities.clone();
-                final_total_log_loss = total_log_loss;
-            }
-            eprintln!("binomial\t{}\t{}\t{}\t{}\t{}\t{}\tkhmloss: {}\tassigned {}", thread_num, epoch, iterations, temp_step, log_binom_loss, log_loss_change, khm_log_loss, num_of_assigned);
-        }
-    }
-    (final_total_log_loss, good_clusters, current_max)
-}
-
-fn em(loci: usize, mut cluster_centers: Vec<Vec<f32>>, cell_data: &Vec<CellData>, num_clusters: usize, epoch: usize, thread_num: usize) -> (f32, Vec<Vec<f32>>, usize) {
-    // sums and denoms for likelihood calculation
-    let mut sums: Vec<Vec<f32>> = Vec::new();
-    let mut denoms: Vec<Vec<f32>> = Vec::new();
-    for cluster in 0..num_clusters {
-        sums.push(Vec::new());
-        denoms.push(Vec::new());
-        for _index in 0..loci {
-            sums[cluster].push(1.0);
-            denoms[cluster].push(2.0); // psuedocounts
-        }
-    }
     let log_prior: f32 = (1.0/(num_clusters as f32)).ln();
-    // current iteration
-    let mut good_clusters = vec![];
+
+    let mut change = 1000.0;
     let mut iterations = 0;
+    //let mut cell_probabilities: Vec<Vec<f32>> = Vec::new();
+    //for _cell in cell_data {
+    //    cell_probabilities.push(Vec::new());
+    //}
     let mut total_log_loss = f32::NEG_INFINITY;
-    let mut final_total_log_loss = f32::NEG_INFINITY;
+    let mut total_log_loss_binom = f32::NEG_INFINITY;
     let mut final_log_probabilities = Vec::new();
     for _cell in 0..cell_data.len() {
         final_log_probabilities.push(Vec::new());
     }
     let log_loss_change_limit = 0.01*(cell_data.len() as f32);
     let temp_steps = 9;
-    let mut current_max = 0;
     let mut last_log_loss = f32::NEG_INFINITY;
     for temp_step in 0..temp_steps {
         //eprintln!("temp step {}",temp_step);
         let mut log_loss_change = 10000.0;
-        while (log_loss_change > log_loss_change_limit) && (iterations < 1000) {
+        //let mut cluster_cells_weighted: Vec<f32> = Vec::new();
+        //for cluster in 0..params.num_clusters { cluster_cells_weighted.push(0.0); }
+        while (log_loss_change > log_loss_change_limit && iterations < 1000) {
+            //for cluster in 0..params.num_clusters { cluster_cells_weighted[cluster] = 0.0; } 
+            //let mut log_loss = 0.0;
             let mut log_binom_loss = 0.0;
-            // reset sum and denoms
             reset_sums_denoms(loci, &mut sums, &mut denoms, num_clusters);
-            let mut cell_khm_perfs = vec![];
             for (celldex, cell) in cell_data.iter().enumerate() {
-                // get the bionomial loss for the cell with current cluster centers
+                //let log_probabilities = sum_of_squares_loss(cell, &cluster_centers, log_prior, celldex);
                 let log_binoms = binomial_loss(cell, &cluster_centers, log_prior);
-                cell_khm_perfs.push((num_clusters as f32).ln() - calculate_khm_perf_for_cell(&log_binoms));
-                // for total loss
                 log_binom_loss += log_sum_exp(&log_binoms);
-                // temp determinstic annealing
-                let mut temp = (cell.total_alleles / (TEMP * 2.0f32.powf(temp_step as f32))).max(1.0);
+                //eprintln!("cell {} loci {} total_alleles {}", celldex, cell.loci.len(), cell.total_alleles);
+                //log_loss += log_sum_exp(&log_binoms);
+                let mut temp = (cell.total_alleles/(TEMP * 2.0f32.powf((temp_step as f32)))).max(1.0);
                 if temp_step == temp_steps - 1 { temp = 1.0; }
-                // apply temp for loss
-                let adjusted_log_binoms = normalize_in_log_with_temp(&log_binoms, temp);
-                // update sums and denoms
-                update_centers_average(&mut sums, &mut denoms, cell, &adjusted_log_binoms);
-                final_log_probabilities[celldex] = log_binoms;
+                //if temp_step > 0 { temp = 1.0; }
+                let probabilities = normalize_in_log_with_temp(&log_binoms, temp);
+                //for cluster in 0..params.num_clusters { cluster_cells_weighted[cluster] += probabilities[cluster]; }
+                update_centers_average(&mut sums, &mut denoms, cell, &probabilities);
+            
+                //println!("normalized probabilities {:?}", probabilities);
+                //cell_probabilities[celldex] = probabilities;
+                final_log_probabilities[celldex] = log_binoms;//log_probabilities;
             }
-            let khm_log_loss = log_sum_exp(&cell_khm_perfs);
+
             total_log_loss = log_binom_loss;
-            log_loss_change = log_binom_loss - last_log_loss;
-            last_log_loss = log_binom_loss;
-            // sums and denoms to update cluster centers
+            log_loss_change = log_binom_loss - last_log_loss;//log_loss - last_log_loss;
+            last_log_loss = log_binom_loss;//log_loss;
+
             update_final(loci, &sums, &denoms, &mut cluster_centers);
             iterations += 1;
-            // using the final log probabilities, get the number of clusters assigned
-            let mut assigned_vec: Vec<usize> = vec![0; num_clusters];
-            for final_log_probability in &final_log_probabilities {
-                let index_of_max: Option<usize> = final_log_probability.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(index, _)| index);
-                assigned_vec[index_of_max.unwrap()] += 1;
-            }
-            let mut num_of_assigned = 0;
-            for entry in assigned_vec {
-                // test for 400 cell per donor
-                if entry > 300 {
-                    num_of_assigned += 1;
-                }
-            }
-            if num_of_assigned >= current_max {
-                eprintln!("GOOD ONE");
-                current_max = num_of_assigned;
-                good_clusters = final_log_probabilities.clone();
-                final_total_log_loss = total_log_loss;
-
-            }
-            eprintln!("binomial\t{}\t{}\t{}\t{}\t{}\t{}\tkhmloss: {} assigned {}", thread_num, epoch, iterations, temp_step, log_binom_loss, log_loss_change, khm_log_loss, num_of_assigned);
+            eprintln!("binomial\t{}\t{}\t{}\t{}\t{}\t{}", thread_num, epoch, iterations, temp_step, log_binom_loss, log_loss_change);//, cluster_cells_weighted);
         }
     }
-    (final_total_log_loss, good_clusters, current_max)
+    //for (celldex, probabilities) in cell_probabilities.iter().enumerate() {
+    //    println!("cell {} with {} loci, cluster probabilities {:?}", celldex, cell_data[celldex].loci.len(), probabilities);
+    //}
+    //for center in 0..cluster_centers.len() {
+    //    for locus in 0..cluster_centers[0].len() {
+    //        println!("cluster {} locus {} {}", center, locus, cluster_centers[center][locus]);
+    //    }
+    //}
+    //println!("total log probability = {}",total_log_loss);
+
+    (total_log_loss, final_log_probabilities)
 }
 
-fn update_final_with_lock(loci: usize, sums: &Vec<Vec<f32>>, denoms: &Vec<Vec<f32>>, cluster_centers: &mut Vec<Vec<f32>>, locked_clusters: &Vec<usize>) {
-    for locus in 0..loci {
-        for cluster in 0..sums.len() {
-            if locked_clusters.contains(&cluster) {
-                continue;
-            }
-            let update = sums[cluster][locus]/denoms[cluster][locus];
-            cluster_centers[cluster][locus] = update.min(0.99).max(0.01);
+fn init_clusters_with_optimal (loci: usize, num_clusters: usize, cell_data: &Vec<CellData>) -> Vec<Vec<f32>> {
+    eprintln!("Optimal clusters start");
+    let mut centers: Vec<Vec<f32>> = Vec::new();
+    for cluster in 0..num_clusters {
+        centers.push(Vec::new());
+        for _ in 0..loci {
+            centers[cluster].push(0.0001);
         }
     }
+    // go through all the loci of cells and assign clusters for 400
+    let mut cluster_index = 0;
+    for (index, cell) in cell_data.iter().enumerate() {
+        if index % 400 == 0 && index != 0 {
+            cluster_index += 1;
+        }
+        for (locus_index, locus) in cell.loci.iter().enumerate() {
+            centers[cluster_index][*locus] += (cell.alt_counts[locus_index] as f32) /  ((cell.alt_counts[locus_index] as f32) + (cell.ref_counts[locus_index] as f32));
+        }
+    }
+    // truncate
+    for cluster in 0..num_clusters {
+        for locus in 0..loci {
+            centers[cluster][locus] = centers[cluster][locus].min(0.9999).max(0.0001);
+        }
+    }
+    eprintln!("Optimal clusters end");
+    centers
 }
 
 // Beta binomial function to take the loss between a cluster center and a cell
