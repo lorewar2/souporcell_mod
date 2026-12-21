@@ -1,2 +1,3 @@
 # souporcell_mod
-Modification for souporcell for testing an whatnot
+Modifications to souporcell to test new methods,
+
