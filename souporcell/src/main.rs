@@ -18,7 +18,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use clap::App;
-use std::f32;
+use f32;
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -27,6 +27,15 @@ use std::path::Path;
 
 use hashbrown::{HashMap,HashSet};
 use itertools::izip;
+
+const MULTIPLY_CLUS: usize = 10;
+const TEST: bool = true;
+// TODO
+// ADD OVERCLUSTERING, BUT OVERCLUSTER UNTIL 100X -> 10X
+// GET BINOIMAL DISTANE FROM EACH CC, TINY NUM OF ITERATIONS?
+// SAVE TO FILE
+
+// PYTHON -> UMAP AND VISUALIZE, AND TRY TO CLUSTER DOUBLET DETECT ETC
 
 fn main() {
     let params = load_params();
@@ -86,6 +95,35 @@ fn souporcell_main(loci_used: usize, cell_data: Vec<CellData>, params: &Params, 
                 if run == 0 {
                     cluster_centers = init_cluster_centers(loci_used, &cell_data, params, &mut thread_data.rng, &locus_to_index, params.num_clusters);
                     locked_cluster_centers = vec![];
+                    if TEST == true {
+                        // calculate the binomial loss here and write and quit
+                        let log_prior: f32 = (1.0 / (params.num_clusters as f32)).ln();
+                        let mut final_log_probabilities = Vec::new();
+                        for _cell in 0..cell_data.len() {
+                            final_log_probabilities.push(Vec::new());
+                        }
+                        for (celldex, cell) in cell_data.iter().enumerate() {
+                            let (log_binoms, _) = binomial_loss_with_min_index(cell, &cluster_centers, log_prior);
+                            final_log_probabilities[celldex] = log_binoms;
+                        }
+                        // write to file
+                        for (bc, log_probs) in barcodes.iter().zip(final_log_probabilities.iter()) {
+                            let mut best = 0;
+                            let mut best_lp = f32::NEG_INFINITY;
+                            for index in 0..log_probs.len() {
+                                if log_probs[index] > best_lp {
+                                    best = index;
+                                    best_lp = log_probs[index];
+                                }
+                            }
+                            print!("{}\t{}\t",bc, best);
+                            for index in 0..log_probs.len() {
+                                print!("{}",log_probs[index]);
+                                if index < log_probs.len() - 1 { print!("\t"); } 
+                            } print!("\n");
+                        }
+                        break
+                    }
                 }
                 // reinitialize bad ones and replace, lock the rest
                 else {
@@ -493,6 +531,7 @@ fn init_cluster_centers(loci_used: usize, cell_data: &Vec<CellData>, params: &Pa
             ClusterInit::RandomUniform => init_cluster_centers_uniform(loci_used, num_clusters, rng),
             ClusterInit::RandomAssignment => init_cluster_centers_random_assignment(loci_used, &cell_data, num_clusters, rng),
             ClusterInit::MiddleVariance => init_cluster_centers_middle_variance(loci_used, &cell_data, num_clusters, rng),
+            ClusterInit::Overcluster => init_cluster_centers_overclustering(loci_used, &cell_data, num_clusters, rng)
         }
     }
 }
@@ -510,6 +549,106 @@ pub fn reader(filename: &str) -> Box<dyn BufRead> {
     }
 }
 
+fn init_cluster_centers_overclustering(loci: usize, cell_data: &Vec<CellData>, num_clusters: usize, rng: &mut StdRng) -> Vec<Vec<f32>> {
+    let mut original_centers: Vec<Vec<f32>> = vec![];
+    // random initialization of clusters initialize twice the number of required clusters
+    for cluster in 0..num_clusters * MULTIPLY_CLUS {
+        original_centers.push(Vec::new());
+        for _ in 0..loci {
+            original_centers[cluster].push(rng.gen::<f32>().min(0.9999).max(0.0001));
+        }
+    }
+    // weights for distance calculation
+    let mut loci_weights = vec![0.0; loci];
+    // go thorugh the 
+    for (_index, cell) in cell_data.iter().enumerate() {
+        // go thorugh the cell locations
+        for locus in 0..cell.loci.len() {
+            let alt_c = cell.alt_counts[locus] as f32;
+            let total = alt_c + (cell.ref_counts[locus] as f32);
+            let locus_index = cell.loci[locus];
+            loci_weights[locus_index] += total;
+        }
+    }
+    // go through the clusters and get the two clusters which are closest with each other
+    while original_centers.len() != num_clusters {
+        eprintln!("Current number of clusters {}", original_centers.len());   
+        let mut closest_2_clusters = vec![];
+        let mut min_dist = f32::MAX;
+        // go through each cluster and compare it to each other 2 loops i guess
+        for (index1, cluster1) in original_centers.iter().enumerate() {
+            for (index2, cluster2) in original_centers.iter().enumerate().skip(index1) {
+                if index1 != index2 {
+                    let curr_dist = cluster_compare(cluster1, cluster2, &loci_weights);
+                    if curr_dist < min_dist {
+                        closest_2_clusters.push((index1, index2));
+                        min_dist = curr_dist;
+                    }
+                }
+            }
+        }
+        closest_2_clusters.reverse();
+        eprintln!("Min distance {} closeset clusters {:?}", min_dist, closest_2_clusters[0]); 
+        // save the two clusters which are closest and merge them together, del on for now
+        if original_centers.len() > num_clusters * 20 { 
+            if closest_2_clusters.len() > 100 {
+                eprintln!("removing {}", 100);
+                for index in 0..100 {
+                    original_centers.remove(closest_2_clusters[index].0);
+                }
+            }
+            else {
+                eprintln!("removing {}", closest_2_clusters.len());
+                for index in 0..closest_2_clusters.len() {
+                    original_centers.remove(closest_2_clusters[index].0);
+                }
+            }
+        }
+        else if original_centers.len() > num_clusters * 10 {
+            eprintln!("removing {}", 10);
+            if closest_2_clusters.len() > 10 { 
+                for index in 0..10 {
+                    original_centers.remove(closest_2_clusters[index].0);
+                }
+            }
+            else {
+                eprintln!("removing {}", closest_2_clusters.len());
+                for index in 0..closest_2_clusters.len() {
+                    original_centers.remove(closest_2_clusters[index].0);
+                }
+            }
+        } 
+        else if original_centers.len() > num_clusters * 5 {
+            eprintln!("removing {}", 5);
+            if closest_2_clusters.len() > 5{ 
+                for index in 0..5 {
+                    original_centers.remove(closest_2_clusters[index].0);
+                }
+            }
+            else {
+                eprintln!("removing {}", closest_2_clusters.len());
+                for index in 0..closest_2_clusters.len() {
+                    original_centers.remove(closest_2_clusters[index].0);
+                }
+            }
+        }
+        else {
+            eprintln!("removing {}", 1);
+            original_centers.remove(closest_2_clusters[0].0);
+        }
+    }
+    original_centers
+}
+
+fn cluster_compare (cluster1: &Vec<f32>, cluster2: &Vec<f32>, loci_weights: &Vec<f32>) -> f32 {
+    let mut squared_dist = 0.0;
+    // go thorugh each loci of the two clusters, and get the squared distance between them multiplied by the locus weight
+    assert!(cluster1.len() == cluster2.len());
+    for locus in 0..cluster1.len() {
+        squared_dist += ((cluster1[locus] - cluster2[locus]) * loci_weights[locus]).powi(2);
+    }
+    squared_dist
+}
 
 fn init_cluster_centers_known_genotypes(loci: usize, params: &Params, _rng: &mut StdRng, locus_to_index: &HashMap<usize, usize>) -> Vec<Vec<f32>> {
     let mut centers: Vec<Vec<f32>> = Vec::new();
@@ -574,7 +713,7 @@ fn init_cluster_centers_random_assignment(loci: usize, cell_data: &Vec<CellData>
         }
     }
     for cell in cell_data {
-        let cluster = rng.gen_range(0..num_clusters);
+        let cluster = rng.gen_range(0, num_clusters);
         for locus in 0..cell.loci.len() {
             let alt_c = cell.alt_counts[locus] as f32;
             let total = alt_c + (cell.ref_counts[locus] as f32);
@@ -745,6 +884,7 @@ enum ClusterInit {
     RandomUniform,
     RandomAssignment,
     MiddleVariance,
+    Overcluster,
 }
 
 #[derive(Clone)]
@@ -761,9 +901,9 @@ fn load_params() -> Params {
     let barcodes = params.value_of("barcodes").unwrap();
     let num_clusters = params.value_of("num_clusters").unwrap();
     let num_clusters = num_clusters.to_string().parse::<usize>().unwrap();
-    let min_alt = params.value_of("min_alt").unwrap_or("4");
+    let min_alt = params.value_of("min_alt").unwrap_or("12");
     let min_alt = min_alt.to_string().parse::<u32>().unwrap();
-    let min_ref = params.value_of("min_ref").unwrap_or("4");
+    let min_ref = params.value_of("min_ref").unwrap_or("12");
     let min_ref = min_ref.to_string().parse::<u32>().unwrap();
     let restarts = params.value_of("restarts").unwrap_or("100");
     let restarts = restarts.to_string().parse::<u32>().unwrap();
@@ -796,9 +936,10 @@ fn load_params() -> Params {
         "random_uniform" => ClusterInit::RandomUniform,
         "random_cell_assignment" => ClusterInit::RandomAssignment,
         "middle_variance" => ClusterInit::MiddleVariance,
+        "overclus" => ClusterInit::Overcluster,
         _ => {
-            assert!(false, "initialization strategy must be one of kmeans++, random_uniform, random_cell_assignment, middle_variance");
-            ClusterInit::RandomAssignment
+            assert!(false, "initialization strategy must be one of kmeans++, random_uniform, random_cell_assignment, middle_variance, overclus");
+            ClusterInit::Overcluster
         },
     };
 
