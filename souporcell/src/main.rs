@@ -168,20 +168,22 @@ fn souporcell_main(loci_used: usize, cell_data: Vec<CellData>, params: &Params, 
     }
     eprintln!("best total log probability = {}", best_log_probability);
     //println!("finished with {}",best_log_probability);
-    for (bc, log_probs) in barcodes.iter().zip(best_log_probabilities.iter()) {
-        let mut best = 0;
-        let mut best_lp = f32::NEG_INFINITY;
-        for index in 0..log_probs.len() {
-            if log_probs[index] > best_lp {
-                best = index;
-                best_lp = log_probs[index];
+    if TEST == false {
+        for (bc, log_probs) in barcodes.iter().zip(best_log_probabilities.iter()) {
+            let mut best = 0;
+            let mut best_lp = f32::NEG_INFINITY;
+            for index in 0..log_probs.len() {
+                if log_probs[index] > best_lp {
+                    best = index;
+                    best_lp = log_probs[index];
+                }
             }
+            print!("{}\t{}\t",bc, best);
+            for index in 0..log_probs.len() {
+                print!("{}",log_probs[index]);
+                if index < log_probs.len() - 1 { print!("\t"); } 
+            } print!("\n");
         }
-        print!("{}\t{}\t",bc, best);
-        for index in 0..log_probs.len() {
-            print!("{}",log_probs[index]);
-            if index < log_probs.len() - 1 { print!("\t"); } 
-        } print!("\n");
     }
 }
 
